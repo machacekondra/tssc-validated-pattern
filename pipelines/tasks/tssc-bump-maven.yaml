@@ -25,6 +25,10 @@ spec:
       default: ""
     - name: FIXED_VERSION
       type: string
+    - name: PIN_TRANSITIVE
+      type: string
+      description: Allow tssc to add a dependencyManagement pin for a transitive dependency.
+      default: "false"
   workspaces:
     - name: source
   steps:
@@ -42,4 +46,4 @@ spec:
         - --package=$(params.PACKAGE)
         - --from=$(params.CURRENT_VERSION)
         - --to=$(params.FIXED_VERSION)
-        - --pin-transitive=false
+        - --pin-transitive=$(params.PIN_TRANSITIVE)

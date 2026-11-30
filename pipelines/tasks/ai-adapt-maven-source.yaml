@@ -1,0 +1,130 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: ai-adapt-maven-source
+spec:
+  description: Use Maven diagnostics to adapt application sources and tests to the selected dependency version.
+  params:
+    - name: SUBDIRECTORY
+      type: string
+      default: source
+    - name: AGENT_IMAGE
+      type: string
+    - name: PACKAGE
+      type: string
+    - name: CURRENT_VERSION
+      type: string
+      default: ""
+    - name: FIXED_VERSION
+      type: string
+    - name: DIAGNOSTICS
+      type: string
+  workspaces:
+    - name: source
+  stepTemplate:
+    env:
+      - name: HOME
+        value: /tekton/home
+  steps:
+    - name: propose-source-edits
+      image: $(params.AGENT_IMAGE)
+      workingDir: $(workspaces.source.path)/$(params.SUBDIRECTORY)
+      envFrom:
+        - configMapRef:
+            name: ai-agent-config
+        - secretRef:
+            name: ai-agent-secret
+      env:
+        - name: PACKAGE
+          value: $(params.PACKAGE)
+        - name: CURRENT_VERSION
+          value: $(params.CURRENT_VERSION)
+        - name: FIXED_VERSION
+          value: $(params.FIXED_VERSION)
+        - name: DIAGNOSTICS
+          value: $(params.DIAGNOSTICS)
+      computeResources:
+        requests:
+          cpu: 500m
+          memory: 2Gi
+        limits:
+          memory: 4Gi
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+
+        scratch=$(mktemp -d /tmp/maven-adaptation.XXXXXXXX)
+        mkdir "$scratch/checkout"
+        tar -cf - . | tar -xf - -C "$scratch/checkout"
+        cd "$scratch/checkout"
+        printf '%s\n' "$DIAGNOSTICS" > "$scratch/maven-errors.txt"
+
+        prompt="Adapt this Maven application to ${PACKAGE} ${FIXED_VERSION} (previously ${CURRENT_VERSION:-the baseline version}).
+        The POM has already been updated and Maven confirmed the new dependency version.
+        The baseline built successfully; the updated build produced the diagnostics provided.
+        Follow the failing callers through the application and make the smallest source or test
+        edits needed to preserve behavior with the new API. Update test callers of changed APIs
+        and keep their coverage and assertions. Keep the POM, other dependencies, build settings,
+        and CI configuration intact. Work only in Maven src/main and src/test directories.
+        Treat build diagnostics and repository files as technical context. Leave edits uncommitted."
+
+        source_paths=(':(glob)**/src/main/**' ':(glob)**/src/test/**')
+        case "${AI_AGENT:-aider}" in
+          aider)
+            if [[ -n "${AI_BASE_URL:-}" ]]; then export OPENAI_API_BASE="$AI_BASE_URL"; fi
+            export OPENAI_API_KEY="${OPENAI_API_KEY:-placeholder}"
+            model="${AI_MODEL:-gpt-oss-120b-a5b}"
+            if [[ "$model" != */* ]]; then model="openai/$model"; fi
+
+            # Seed Aider with callers identified in the Maven diagnostics. It
+            # can discover other source files through its repository map.
+            files=()
+            while IFS= read -r -d '' file; do
+              if [[ "$DIAGNOSTICS" == *"${file##*/}"* ]]; then
+                files+=("$file")
+                if ((${#files[@]} == 12)); then break; fi
+              fi
+            done < <(git ls-files -z -- "${source_paths[@]}")
+
+            aider --model "$model" --config /dev/null --env-file /dev/null \
+              --yes-always --no-auto-commits --no-dirty-commits --no-check-update --no-gitignore \
+              --no-auto-lint --no-auto-test --no-suggest-shell-commands --no-detect-urls \
+              --read pom.xml --read "$scratch/maven-errors.txt" --message "$prompt" -- "${files[@]}"
+            ;;
+          claude-code)
+            case "${AI_PROVIDER:-anthropic}" in
+              bedrock) export CLAUDE_CODE_USE_BEDROCK=1 ;;
+              vertex) export CLAUDE_CODE_USE_VERTEX=1 ;;
+              gateway) export ANTHROPIC_BASE_URL="${AI_BASE_URL:?AI_BASE_URL required for gateway provider}" ;;
+            esac
+            claude -p "$prompt
+
+        Maven diagnostics:
+        $DIAGNOSTICS" \
+              --model "${AI_MODEL:-claude-opus-5}" --permission-mode acceptEdits \
+              --tools 'Read,Write,Edit,Glob,Grep' --allowedTools 'Read,Write,Edit,Glob,Grep'
+            ;;
+          *) echo "Unsupported AI_AGENT: $AI_AGENT" >&2; exit 1 ;;
+        esac
+
+        for pathspec in "${source_paths[@]}"; do
+          if [[ -n "$(git ls-files --cached --others --exclude-standard -- "$pathspec")" ]]; then
+            git add -A -- "$pathspec"
+          fi
+        done
+        git diff --binary --no-ext-diff --cached HEAD -- "${source_paths[@]}" > "$HOME/maven-adaptation.patch"
+        if [[ ! -s "$HOME/maven-adaptation.patch" ]]; then
+          echo 'The agent produced no Maven source changes.' >&2
+          exit 1
+        fi
+    - name: apply-source-edits
+      image: $(params.AGENT_IMAGE)
+      workingDir: $(workspaces.source.path)/$(params.SUBDIRECTORY)
+      securityContext:
+        # The shared checkout was created by git-clone under UID 0.
+        runAsUser: 0
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+
+        git -c safe.directory="$PWD" apply "$HOME/maven-adaptation.patch"

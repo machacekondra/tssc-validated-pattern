@@ -15,8 +15,8 @@ pipelines/
                tssc-bump-maven, ...)
   pipelines/   Tekton Pipeline definitions — the workflows that compose
                the tasks (ci-build-publish, agentic-cve-analysis, ...)
-  triggers/    The issue-comment EventListener — /remediate, /remediate-bump,
-               and /generate-tests-* slash commands on GitLab issues
+  triggers/    The issue-comment EventListener for remediation and test generation
+               slash commands on GitLab issues
   config/      AI backend configuration (ai-agent-config) and agent-skill
                ConfigMaps — mounted into task pods at runtime
 ```
@@ -75,7 +75,7 @@ one can match:
 | Push to default branch | Pipelines as Code | `.tekton/push-ci.yaml` committed in the app repo + Repository CR |
 | Merge request (opened) | — nothing runs | Merge-gating is off; remediation MRs merge without a verify pipeline |
 | MR comment (`/generate-tests-unit`) | Pipelines as Code | `.tekton/generate-tests-comment.yaml` committed in the app repo |
-| **Issue comment** (`/remediate`, `/remediate-bump`, `/generate-tests-*`) | **agentic-issue-commands EventListener** | `pipelines/triggers/` + Note Hook webhook |
+| **Issue comment** (`/remediate`, `/remediate-bump`, `/remediate-auto`, `/generate-tests-*`) | **agentic-issue-commands EventListener** | `pipelines/triggers/` + Note Hook webhook |
 
 The split exists because PaC only understands push, MR and MR-comment
 webhooks — it never matches a comment on an *issue*, and the issue-comment
@@ -90,17 +90,30 @@ supported command.
 
 ### Remediation commands
 
-Each command has its own trigger and Pipeline. Both read the CVE decision
+Each command has its own trigger and Pipeline. All three read the CVE decision
 from the issue. Put optional YAML or JSON decision overrides after the command.
+Quote version strings in overrides to preserve the exact Maven coordinates.
 
 | Issue comment | Pipeline | Remediation Task |
 |---|---|---|
 | `/remediate` | `agentic-cve-remediation` | `ai-remediate-dependency` |
 | `/remediate-bump` | `cve-remediation-bump` | `tssc-bump-maven` |
+| `/remediate-auto` | `cve-remediation-auto` | `tssc-bump-maven`, `maven-upgrade-check`, and `ai-adapt-maven-source` when needed |
 
 Use `/remediate-bump` when the version is declared in the Maven project. The
 Pipeline builds the updated project with `mvn package` and opens a PR or MR
 when the build succeeds and there are POM changes to submit.
+
+Comment `/remediate-auto` on a CVE issue to check the Maven baseline and try
+the selected dependency version. If the baseline passes with the requested
+version, the run stops there. If `mvn clean package` passes after the bump, the
+pipeline opens a PR or MR with the POM change. If the bump causes a Maven
+compiler or Surefire test failure, the configured AI agent receives the build
+diagnostics and can adapt files under `src/main` and `src/test`. The pipeline
+checks the resolved version and reruns `mvn clean package` before submitting
+the source patch with the POM change. Baseline, resolution, and other build
+failures stop the run. The checks cover compilation and unit tests in the
+default Maven build. Deployed-app tests run through the test-generation flow.
 
 ## Alternative layouts (and why they were not chosen)
 

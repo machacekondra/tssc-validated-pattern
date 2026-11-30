@@ -1,0 +1,119 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: maven-upgrade-check
+spec:
+  description: Check the resolved Maven dependency version and run the package lifecycle in a scratch copy.
+  params:
+    - name: SUBDIRECTORY
+      type: string
+      default: source
+    - name: AGENT_IMAGE
+      type: string
+    - name: MODE
+      type: string
+      description: baseline, probe, or verify. Only probe may request source adaptation.
+    - name: PACKAGE
+      type: string
+    - name: CURRENT_VERSION
+      type: string
+      default: ""
+    - name: FIXED_VERSION
+      type: string
+  workspaces:
+    - name: source
+    - name: maven-settings
+      readOnly: true
+  results:
+    - name: STATUS
+      description: passed, already-fixed, or adaptation-required.
+    - name: DIAGNOSTICS
+      description: Bounded Maven failure details for the coding agent.
+  steps:
+    - name: check
+      image: $(params.AGENT_IMAGE)
+      workingDir: $(workspaces.source.path)/$(params.SUBDIRECTORY)
+      env:
+        - name: MODE
+          value: $(params.MODE)
+        - name: PACKAGE
+          value: $(params.PACKAGE)
+        - name: CURRENT_VERSION
+          value: $(params.CURRENT_VERSION)
+        - name: FIXED_VERSION
+          value: $(params.FIXED_VERSION)
+        - name: MAVEN_SETTINGS
+          value: $(workspaces.maven-settings.path)/settings.xml
+        - name: HOME
+          value: /tekton/home
+      script: |
+        #!/usr/bin/env bash
+        set -euo pipefail
+
+        fail() {
+          echo "$*" >&2
+          exit 1
+        }
+
+        case "$MODE" in baseline|probe|verify) ;; *) fail "Invalid check mode: $MODE" ;; esac
+        [[ "$PACKAGE" =~ ^[a-zA-Z0-9_.-]+:[a-zA-Z0-9_.-]+$ ]] || fail "Expected Maven groupId:artifactId."
+        [[ "$FIXED_VERSION" =~ ^[a-zA-Z0-9_.+-]+$ ]] || fail "Expected a fixed Maven version."
+        test -r "$MAVEN_SETTINGS" || fail "Missing Maven settings.xml."
+
+        if [[ "$MODE" != baseline ]]; then
+          edited_poms=$(git -c safe.directory="$PWD" diff --name-only HEAD -- ':(glob)**/pom.xml')
+          test -n "$edited_poms" || fail "The Maven bump produced no POM changes."
+        fi
+
+        # Keep Maven output and generated files out of the shared checkout.
+        scratch=$(mktemp -d /tmp/maven-upgrade.XXXXXXXX)
+        mkdir "$scratch/checkout"
+        tar -cf - . | tar -xf - -C "$scratch/checkout"
+        cd "$scratch/checkout"
+        maven=mvn
+        if [[ -x ./mvnw ]]; then maven=./mvnw; fi
+        maven_args=(-B -ntp -Dstyle.color=never -s "$MAVEN_SETTINGS" "-Dmaven.repo.local=$HOME/.m2/repository")
+
+        # JSON avoids matching a version that only appears in a POM or on an
+        # omitted dependency. Append each module's tree to the same file.
+        "$maven" "${maven_args[@]}" org.apache.maven.plugins:maven-dependency-plugin:3.7.0:tree \
+          "-Dincludes=$PACKAGE" -Dverbose=false -DappendOutput=true \
+          -DoutputType=json "-DoutputFile=$scratch/dependencies.json"
+        versions=$(jq -r --arg group "${PACKAGE%:*}" --arg artifact "${PACKAGE#*:}" '
+          .children[]? | recurse(.children[]?)
+          | select(.groupId == $group and .artifactId == $artifact) | .version
+        ' "$scratch/dependencies.json" | sort -u)
+        test -n "$versions" || fail "$PACKAGE was not found in the resolved Maven dependency tree."
+        printf 'Resolved %s (%s):\n%s\n' "$PACKAGE" "$MODE" "$versions"
+
+        printf '' > "$(results.DIAGNOSTICS.path)"
+        status=passed
+        if [[ "$MODE" == baseline ]]; then
+          if [[ "$versions" == "$FIXED_VERSION" ]]; then
+            status=already-fixed
+          elif [[ -n "$CURRENT_VERSION" && "$versions" != "$CURRENT_VERSION" ]]; then
+            fail "Expected current version $CURRENT_VERSION for $PACKAGE. Check the issue's CVE decision."
+          fi
+        elif [[ "$versions" != "$FIXED_VERSION" ]]; then
+          fail "Maven does not resolve $PACKAGE to the requested version $FIXED_VERSION."
+        fi
+
+        log="$scratch/package.log"
+        if "$maven" "${maven_args[@]}" clean package 2>&1 | tee "$log"; then
+          printf '%s' "$status" > "$(results.STATUS.path)"
+          exit 0
+        fi
+
+        # The baseline must pass. In the probe, only standard Maven compiler
+        # and Surefire failures provide evidence for an application edit.
+        if [[ "$MODE" == probe ]] && grep -Eq \
+          '^\[ERROR\] Failed to execute goal .*:maven-(compiler-plugin:[^:]+:(compile|testCompile).*Compilation failure|surefire-plugin:[^:]+:test.*There are test failures)' "$log"; then
+          # Task results have a small size limit. Full diagnostics are in the
+          # TaskRun log, and the agent gets repository-relative error paths.
+          awk -v prefix="$(pwd -P)/" '/^\[ERROR\]/ {gsub(prefix,"",$0); print}' "$log" > "$scratch/errors.log"
+          head -c 2300 "$scratch/errors.log" > "$(results.DIAGNOSTICS.path)"
+          printf 'adaptation-required' > "$(results.STATUS.path)"
+          exit 0
+        fi
+
+        fail "Maven $MODE build failed. See the Maven output above."

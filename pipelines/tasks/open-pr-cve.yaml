@@ -47,6 +47,12 @@ spec:
         empty (the default) for manual or other triggers, which leaves the body
         with no issue reference.
       default: ""
+    - name: MAVEN_UPGRADE_STATUS
+      type: string
+      description: >-
+        Auto remediation's probe result. `passed` publishes a validated POM bump;
+        `adaptation-required` includes Maven sources and tests after validation.
+      default: ""
     - name: SCM_SECRET_NAME
       type: string
       default: scm-auth-secret
@@ -98,12 +104,22 @@ spec:
           value: $(params.JUSTIFICATION)
         - name: ISSUE_IID
           value: $(params.ISSUE_IID)
+        - name: MAVEN_UPGRADE_STATUS
+          value: $(params.MAVEN_UPGRADE_STATUS)
       script: |
         #!/usr/bin/env bash
         set -euo pipefail
 
         TOKEN="$(cat /run/secrets/scm/token)"
         USERNAME="$(cat /run/secrets/scm/username 2>/dev/null || echo oauth2)"
+
+        if [[ -n "$MAVEN_UPGRADE_STATUS" ]]; then
+          # Use a writable copy of the validated tree so publication does not
+          # depend on owning the original checkout or the POMs replaced by tssc.
+          scratch=$(mktemp -d /tmp/remediate-auto.XXXXXXXX)
+          tar -cf - . | tar -xf - -C "$scratch"
+          cd "$scratch"
+        fi
 
         # The workspace repo was cloned by a different arbitrary OpenShift uid than
         # this pod runs as, so git rejects it ("detected dubious ownership") and then
@@ -122,6 +138,10 @@ spec:
 
         # Any staged, unstaged, or untracked change means there is something to PR.
         if [ -z "$(git status --porcelain)" ]; then
+          if [[ -n "$MAVEN_UPGRADE_STATUS" ]]; then
+            echo "The validated upgrade has no changes to publish." >&2
+            exit 1
+          fi
           echo "No changes to submit; skipping PR."
           printf '' > "$(results.PR_URL.path)"
           exit 0
@@ -146,6 +166,24 @@ spec:
         for ps in pom.xml '*/pom.xml' REMEDIATION.md; do
           git add -A -- "${ps}" 2>/dev/null || true
         done
+        if [[ -n "$MAVEN_UPGRADE_STATUS" ]]; then
+          if git diff --cached --quiet -- ':(glob)**/pom.xml'; then
+            echo "The validated upgrade has no staged POM changes." >&2
+            exit 1
+          fi
+          if [[ "$MAVEN_UPGRADE_STATUS" == adaptation-required ]]; then
+            source_paths=(':(glob)**/src/main/**' ':(glob)**/src/test/**')
+            for ps in "${source_paths[@]}"; do
+              if [[ -n "$(git ls-files --cached --others --exclude-standard -- "$ps")" ]]; then
+                git add -A -- "$ps"
+              fi
+            done
+            if git diff --cached --quiet -- "${source_paths[@]}"; then
+              echo "The validated adaptation has no staged source changes." >&2
+              exit 1
+            fi
+          fi
+        fi
         if git diff --cached --quiet; then
           echo "No dependency changes to submit after filtering; skipping PR."
           printf '' > "$(results.PR_URL.path)"
@@ -153,6 +191,9 @@ spec:
         fi
 
         BRANCH="rhtpa/remediate-${CVE_ID:-update}-$(date +%s)"
+        if [[ -n "$MAVEN_UPGRADE_STATUS" ]]; then
+          BRANCH="rhtpa/remediate-auto-${CVE_ID:-update}-${scratch##*.}"
+        fi
         git checkout -b "${BRANCH}"
         git commit -m "fix(${CVE_ID}): bump ${PACKAGE} to ${FIXED_VERSION} 
 
@@ -171,6 +212,12 @@ spec:
         - CVE: ${CVE_ID}
         - Dependency: ${PACKAGE} -> ${FIXED_VERSION}
         - Rationale: ${JUSTIFICATION}"
+
+        if [[ "$MAVEN_UPGRADE_STATUS" == adaptation-required ]]; then
+          BODY="${BODY}
+
+        Includes AI-assisted source adaptation. Maven clean package passed with the upgraded dependency."
+        fi
 
         # If this run was started from an issue comment (ISSUE_IID set by the
         # trigger), link the MR/PR back to that issue. GitLab and GitHub both turn
@@ -210,5 +257,9 @@ spec:
             ;;
         esac
 
+        if [[ -n "$MAVEN_UPGRADE_STATUS" && -z "$PR_URL" ]]; then
+          echo "Failed to create a PR/MR from branch $BRANCH." >&2
+          exit 1
+        fi
         echo "PR/MR: ${PR_URL:-<none captured>}"
         printf '%s' "${PR_URL}" > "$(results.PR_URL.path)"
